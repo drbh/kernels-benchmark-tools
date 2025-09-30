@@ -1,0 +1,8 @@
+.bak
+*.egg-info
+build
+.venv
+__pycache__
+*.pyc
+*.jsonl
+*.png
