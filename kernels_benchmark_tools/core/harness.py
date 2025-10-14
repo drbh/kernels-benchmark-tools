@@ -2,6 +2,7 @@ from __future__ import annotations
 import json, os, time, uuid, statistics as stats, platform
 from typing import Any, Callable, Dict, Iterable, List, Sequence
 import torch
+from torch.utils.benchmark import Timer
 
 IMPLS: Dict[str, Callable] = {}
 
@@ -28,11 +29,6 @@ def _env_block() -> dict:
     }
 
 
-def _sync():
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
-
-
 def _reset_peak():
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
@@ -42,23 +38,6 @@ def _peak():
     if torch.cuda.is_available():
         return int(torch.cuda.max_memory_allocated())
     return None
-
-
-def _event_pair():
-    if torch.cuda.is_available():
-        return torch.cuda.Event(enable_timing=True), torch.cuda.Event(
-            enable_timing=True
-        )
-    return None
-
-
-def _elapsed_ms(ev_pair, t0=None):
-    if ev_pair is not None:
-        start, end = ev_pair
-        end.record()
-        _sync()
-        return float(start.elapsed_time(end))
-    return (time.perf_counter() - t0) * 1e3
 
 
 def _quantiles(xs: List[float], qs=(0.10, 0.50, 0.90)) -> tuple[float, ...]:
@@ -81,6 +60,21 @@ def run(
     include: List[str] | None = None,
     exclude: List[str] | None = None,
 ):
+    """
+    Run benchmarks on a set of workloads and implementations.
+
+    Uses torch.utils.benchmark.Timer for timing measurements, which provides:
+    - Automatic CUDA synchronization (handles torch.cuda.synchronize() internally)
+    - Robust timing across CPU/CUDA devices
+    - Proper handling of edge cases (streams, autograd state, etc.)
+
+    Additional metadata captured beyond basic timing:
+    - IQR (interquartile range) for variance analysis
+    - raw_times: full array of all timing measurements
+    - has_warnings: flag for high variance (IQR > 10% of median)
+    - compile_ms: separate first-run compilation time
+    - peak_bytes: peak CUDA memory usage
+    """
     os.makedirs(os.path.dirname(jsonl) or ".", exist_ok=True)
     run_id = uuid.uuid4().hex
     names = list(IMPLS.keys())
@@ -98,34 +92,43 @@ def run(
             fn = IMPLS[name]
             try:
                 _reset_peak()
-                # first call (compile)
-                ev = _event_pair()
-                if ev:
-                    ev[0].record()
-                else:
-                    t0 = time.perf_counter()
-                fn(*inputs)
-                _sync()
-                compile_ms = _elapsed_ms(ev, t0 if ev is None else None)
-                # warmup
-                for _ in range(max(0, warmup - 1)):
-                    fn(*inputs)
-                    _sync()
-                # reps
+
+                # Compile time measurement (first call, handled by Timer with sync)
+                timer = Timer(
+                    stmt="fn(*inputs)",
+                    globals={"fn": fn, "inputs": inputs},
+                    label=name,
+                    sub_label=str(wl.get("name", "")),
+                    description=f"{wl.get('dtype', '')}",
+                )
+                t_compile = timer.timeit(1)
+                compile_ms = t_compile.mean * 1000
+
+                # Warmup runs
+                if warmup > 0:
+                    timer.timeit(warmup)
+
+                # Main timing: individual reps (Timer handles CUDA sync automatically)
                 times = []
                 for _ in range(reps):
-                    ev = _event_pair()
-                    if ev:
-                        ev[0].record()
-                    else:
-                        t0 = time.perf_counter()
-                    fn(*inputs)
-                    _sync()
-                    times.append(_elapsed_ms(ev, t0 if ev is None else None))
+                    t = timer.timeit(1)
+                    times.append(t.mean * 1000)  # Convert to milliseconds
+
+                # Correctness check
                 out = fn(*inputs)
-                _sync()
                 corr = cmp(out, ref_out)
+
+                # Compute statistics
                 p10, p50, p90 = _quantiles(times, (0.10, 0.50, 0.90))
+                q25, q75 = _quantiles(times, (0.25, 0.75))[:2]
+                iqr = q75 - q25
+
+                # Check for high variance (similar to Timer's has_warnings)
+                has_warnings = False
+                if times and p50 > 0:
+                    cv = iqr / p50  # Coefficient of variation
+                    has_warnings = cv > 0.1  # Warn if IQR > 10% of median
+
                 rec = {
                     "ts": now(),
                     "run": run_id,
@@ -138,6 +141,9 @@ def run(
                         "p50": p50,
                         "p90": p90,
                         "mean": float(stats.fmean(times)),
+                        "iqr": iqr,  # NEW: Interquartile range
+                        "raw_times": times,  # NEW: All raw timing data
+                        "has_warnings": has_warnings,  # NEW: High variance warning
                         "reps": reps,
                         "warmup": warmup,
                     },
