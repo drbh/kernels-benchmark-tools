@@ -3,6 +3,7 @@ import json, os, time, uuid, statistics as stats, platform
 from typing import Any, Callable, Dict, Iterable, List, Sequence
 import torch
 from torch.utils.benchmark import Timer
+from torch.profiler import profile, ProfilerActivity, record_function
 
 IMPLS: Dict[str, Callable] = {}
 
@@ -59,6 +60,7 @@ def run(
     cmp: Callable[[Any, Any], dict],
     include: List[str] | None = None,
     exclude: List[str] | None = None,
+    profile_trace: bool = False,
 ):
     """
     Run benchmarks on a set of workloads and implementations.
@@ -74,6 +76,11 @@ def run(
     - has_warnings: flag for high variance (IQR > 10% of median)
     - compile_ms: separate first-run compilation time
     - peak_bytes: peak CUDA memory usage
+
+    Args:
+        profile_trace: If True, run torch.profiler on each implementation and print
+                       trace summary to stdout (no files saved). Shows CPU/CUDA time,
+                       kernel launches, and memory operations.
     """
     os.makedirs(os.path.dirname(jsonl) or ".", exist_ok=True)
     run_id = uuid.uuid4().hex
@@ -117,6 +124,32 @@ def run(
                 # Correctness check
                 out = fn(*inputs)
                 corr = cmp(out, ref_out)
+
+                # Optional profiling trace (printed to stdout, no files saved)
+                if profile_trace:
+                    activities = [ProfilerActivity.CPU]
+                    if torch.cuda.is_available():
+                        activities.append(ProfilerActivity.CUDA)
+
+                    print(f"\n{'='*70}")
+                    print(f"PROFILE TRACE: {name} | {wl.get('name', 'workload')}")
+                    print(f"{'='*70}")
+
+                    with profile(
+                        activities=activities,
+                        record_shapes=True,
+                        with_stack=False,
+                    ) as prof:
+                        with record_function(f"{name}"):
+                            for _ in range(3):  # Profile 3 runs for stable stats
+                                fn(*inputs)
+
+                    # Print key_averages table to stdout
+                    print(prof.key_averages().table(
+                        sort_by="cuda_time_total" if torch.cuda.is_available() else "cpu_time_total",
+                        row_limit=20
+                    ))
+                    print()
 
                 # Compute statistics
                 p10, p50, p90 = _quantiles(times, (0.10, 0.50, 0.90))

@@ -81,6 +81,9 @@ if __name__ == "__main__":
     device = "cuda" if torch.cuda.is_available() else "cpu"
     dtype = "float32" if device == "cpu" else "bfloat16"
 
+    # Check for profiling flag
+    enable_profiling = "--profile" in sys.argv
+
     # Generate workloads based on device
     if device == "cuda":
         wl = list(kbt.rms_norm.llama_workloads(dtype=dtype))
@@ -93,6 +96,8 @@ if __name__ == "__main__":
 
     print(f"Running RMS norm benchmarks on {device} with {dtype}")
     print(f"Testing {len(wl)} workloads")
+    if enable_profiling:
+        print("Profiling enabled - will print trace summaries\n")
 
     kbt.run(
         wl,
@@ -102,6 +107,7 @@ if __name__ == "__main__":
         gen=kbt.rms_norm.gen_inputs,
         ref=kbt.rms_norm.ref_rms_norm,
         cmp=kbt.rms_norm.cmp_allclose,
+        profile_trace=enable_profiling,  # Enable with --profile flag
     )
 
     # Generate summary and visualization
